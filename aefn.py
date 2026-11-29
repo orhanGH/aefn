@@ -1,4 +1,4 @@
-"""Modular Energy Flow Network baseline."""
+"""Energy Flow Networks with interchangeable particle encoders."""
 
 import tensorflow as tf
 from tf_keras import Model, layers
@@ -47,6 +47,73 @@ def _mask_energies(energies, mask_val):
     return energies * tf.cast(tf.not_equal(energies, mask_val), energies.dtype)
 
 
+class PhiAttention(Model):
+    """Encode `[phats, valid]` with self-attention over the particle axis.
+
+    `phats` has shape (batch, particles, 2) and `valid` is a Boolean
+    tensor of shape (batch, particles). Returns particle embeddings
+    of shape (batch, particles, latent_dim), with zeros at invalid positions.
+    """
+
+    def __init__(
+        self,
+        latent_dim,
+        *,
+        num_heads=4,
+        num_blocks=2,
+        hidden_dim=32,
+        ff_dim=64,
+        dropout=0.0,
+        name="phi_attention",
+    ):
+        dimensions = {
+            "latent_dim": latent_dim,
+            "num_heads": num_heads,
+            "num_blocks": num_blocks,
+            "hidden_dim": hidden_dim,
+            "ff_dim": ff_dim,
+        }
+        for option, value in dimensions.items():
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{option} must be a positive integer")
+        if hidden_dim % num_heads:
+            raise ValueError("hidden_dim must be divisible by num_heads")
+        if not 0.0 <= dropout < 1.0:
+            raise ValueError("dropout must be in [0, 1)")
+
+        phats = layers.Input(shape=(None, 2), name="particle_coordinates")
+        valid = layers.Input(shape=(None,), dtype=tf.bool, name="valid_particles")
+        valid_tokens = valid[..., tf.newaxis]
+        coordinates = tf.where(valid_tokens, phats, tf.zeros_like(phats))
+
+        # Give a fully padded jet one dummy key so every softmax has support.
+        fully_padded = ~tf.reduce_any(valid, axis=1, keepdims=True)
+        first_token = tf.range(tf.shape(valid)[1]) == 0
+        valid_keys = valid | (fully_padded & first_token)
+        attention_mask = valid_keys[:, tf.newaxis, :]
+
+        features = layers.Dense(hidden_dim, name="input_projection")(coordinates)
+        for index in range(num_blocks):
+            normalized = layers.LayerNormalization(epsilon=1e-5)(features)
+            attended = layers.MultiHeadAttention(
+                num_heads=num_heads,
+                key_dim=hidden_dim // num_heads,
+                dropout=dropout,
+                name=f"self_attention_{index}",
+            )(normalized, normalized, attention_mask=attention_mask)
+            features = features + layers.Dropout(dropout)(attended)
+
+            normalized = layers.LayerNormalization(epsilon=1e-5)(features)
+            hidden = layers.Dense(ff_dim, activation="gelu")(normalized)
+            feedforward = layers.Dense(hidden_dim)(hidden)
+            features = features + layers.Dropout(dropout)(feedforward)
+
+        features = layers.LayerNormalization(epsilon=1e-5)(features)
+        embeddings = layers.Dense(latent_dim, name="latent_projection")(features)
+        outputs = tf.where(valid_tokens, embeddings, tf.zeros_like(embeddings))
+        super().__init__(inputs=[phats, valid], outputs=outputs, name=name)
+
+
 class AEFN(Model):
     """EnergyFlow-style model accepting `[zs, phats]`.
 
@@ -55,6 +122,12 @@ class AEFN(Model):
     layers or models. Phi must return (batch, particles, latent_dim)
     and preserve particle order. F takes (batch, latent_dim) and
     returns (batch, features) for the output head.
+
+    With `attention_phi=True`, use two angular coordinates per particle.
+    Pass `phi_attention_kwargs` to configure PhiAttention. Its output
+    width is `Phi_sizes[-1]`, and particles with zero masked weight
+    are excluded from attention. Custom `phi` uses the standard one-input
+    interface and is available with `attention_phi=False`.
     """
 
     def __init__(
@@ -67,6 +140,7 @@ class AEFN(Model):
         attention_f: bool = False,
         phi=None,
         f=None,
+        phi_attention_kwargs=None,
         Phi_acts="relu",
         F_acts="relu",
         latent_dropout=0.0,
@@ -79,10 +153,17 @@ class AEFN(Model):
         for flag, value in (("attention_phi", attention_phi), ("attention_f", attention_f)):
             if not isinstance(value, bool):
                 raise TypeError(f"{flag} must be a Boolean")
-            if value:
-                raise ValueError(f"{flag} must be False for the EFN baseline")
-
-        if phi is None:
+        if attention_f:
+            raise ValueError("attention_f=True is unsupported")
+        if attention_phi:
+            if phi is not None:
+                raise ValueError("phi must be None when attention_phi=True")
+            if input_dim != 2:
+                raise ValueError("attention_phi=True requires input_dim=2")
+            if len(Phi_sizes) == 0:
+                raise ValueError("Phi_sizes must specify a latent width when attention_phi=True")
+            phi = PhiAttention(Phi_sizes[-1], **(phi_attention_kwargs or {}))
+        elif phi is None:
             phi = _dense_stack(
                 (None, input_dim),
                 Phi_sizes,
@@ -96,7 +177,10 @@ class AEFN(Model):
         weights = layers.Lambda(
             _mask_energies, arguments={"mask_val": mask_val}, name="mask"
         )(zs)
-        particle_embeddings = phi(phats)
+        if attention_phi:
+            particle_embeddings = phi([phats, tf.not_equal(weights, 0.0)])
+        else:
+            particle_embeddings = phi(phats)
         latent = layers.Dot(axes=1, name="sum")([weights, particle_embeddings])
         f_input = latent
         if latent_dropout > 0:
