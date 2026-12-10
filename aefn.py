@@ -3,7 +3,6 @@
 import tensorflow as tf
 from tf_keras import Model, layers
 
-
 def _per_layer(value, widths, name):
     if isinstance(value, (list, tuple)):
         if len(value) != len(widths):
@@ -11,7 +10,7 @@ def _per_layer(value, widths, name):
         return value
     return [value] * len(widths)
 
-
+# Convert the activations to keras layer objects
 def _activation(activation):
     if isinstance(activation, layers.Layer):
         return activation
@@ -24,7 +23,7 @@ def _activation(activation):
         return advanced[activation]()
     return layers.Activation(activation)
 
-
+# Create MLP for both phi and F
 def _dense_stack(input_shape, widths, activations, dropouts, *, name, particlewise):
     inputs = layers.Input(shape=input_shape)
     features = inputs
@@ -32,6 +31,7 @@ def _dense_stack(input_shape, widths, activations, dropouts, *, name, particlewi
         prefix = "tdist" if particlewise else "dense"
         layer_name = f"{prefix}_{index}"
         if particlewise:
+            # Apply the same layer to each particle independently
             dense = layers.TimeDistributed(
                 layers.Dense(width, kernel_initializer="he_uniform"), name=layer_name
             )
@@ -42,7 +42,7 @@ def _dense_stack(input_shape, widths, activations, dropouts, *, name, particlewi
             features = layers.Dropout(rate, name=f"{layer_name}_dropout")(features)
     return Model(inputs, features, name=name)
 
-
+# Ensure padding entries have zero weight during aggregation
 def _mask_energies(energies, mask_val):
     return energies * tf.cast(tf.not_equal(energies, mask_val), energies.dtype)
 
@@ -73,6 +73,9 @@ class PhiAttention(Model):
             "hidden_dim": hidden_dim,
             "ff_dim": ff_dim,
         }
+        
+        # Checking if the dimensions are positive integers
+        # and whether dropout is a valid probability
         for option, value in dimensions.items():
             if type(value) is not int or value < 1:
                 raise ValueError(f"{option} must be a positive integer")
@@ -80,20 +83,28 @@ class PhiAttention(Model):
             raise ValueError("hidden_dim must be divisible by num_heads")
         if not 0.0 <= dropout < 1.0:
             raise ValueError("dropout must be in [0, 1)")
+        
+        phats = layers.Input(shape=(None, 2), name="particle_coordinates") # Angular coordinates
+        valid = layers.Input(shape=(None,), dtype=tf.bool, name="valid_particles") # Which particle slots correspond real constituents
+        valid_tokens = valid[..., tf.newaxis] # Expand validity mask (B,N)->(B,N,1)
+        coordinates = tf.where(valid_tokens, phats, tf.zeros_like(phats)) # Zeroing padded coordinates
 
-        phats = layers.Input(shape=(None, 2), name="particle_coordinates")
-        valid = layers.Input(shape=(None,), dtype=tf.bool, name="valid_particles")
-        valid_tokens = valid[..., tf.newaxis]
-        coordinates = tf.where(valid_tokens, phats, tf.zeros_like(phats))
-
-        # Give a fully padded jet one dummy key so every softmax has support.
-        fully_padded = ~tf.reduce_any(valid, axis=1, keepdims=True)
-        first_token = tf.range(tf.shape(valid)[1]) == 0
-        valid_keys = valid | (fully_padded & first_token)
+        # Give a fully padded jet one dummy key so every softmax has support
+        # Ensure attention matrix doesn't contain padded particles 
+        # Check if at least one valid particle exists
+        # Identify first particle position (numerical fallback for empty jets)
+        # Create valid attention keys, treats the first slot as a valid attention key only for a jet with no valid constituents, since
+        # softmax cannot form a probability distribution over an empty set of allowed keys.
+        # At the end of we use original valid mask, not valid_keys
+        # Apply the same permitted-key mask to every query particle to create attention mask
+        fully_padded = ~tf.reduce_any(valid, axis=1, keepdims=True) 
+        first_token = tf.range(tf.shape(valid)[1]) == 0 
+        valid_keys = valid | (fully_padded & first_token) 
         attention_mask = valid_keys[:, tf.newaxis, :]
 
         features = layers.Dense(hidden_dim, name="input_projection")(coordinates)
         for index in range(num_blocks):
+            # Prepare the embeddings for attention
             normalized = layers.LayerNormalization(epsilon=1e-5)(features)
             attended = layers.MultiHeadAttention(
                 num_heads=num_heads,
@@ -101,8 +112,8 @@ class PhiAttention(Model):
                 dropout=dropout,
                 name=f"self_attention_{index}",
             )(normalized, normalized, attention_mask=attention_mask)
+            # Residual addition
             features = features + layers.Dropout(dropout)(attended)
-
             normalized = layers.LayerNormalization(epsilon=1e-5)(features)
             hidden = layers.Dense(ff_dim, activation="gelu")(normalized)
             feedforward = layers.Dense(hidden_dim)(hidden)
