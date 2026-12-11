@@ -74,6 +74,7 @@ model = AEFN(
         "hidden_dim": 32,
         "ff_dim": 64,
         "dropout": 0.0,
+        "use_ffn": True,
     },
 )
 probabilities = model([zs, phats], training=False)
@@ -81,15 +82,31 @@ probabilities = model([zs, phats], training=False)
 
 The options above are the defaults. `PhiAttention` projects the two angular
 coordinates per particle to `hidden_dim`. Each block uses pre-normalized
-multi-head self-attention and a GELU feedforward network with residual
-connections. `hidden_dim` must be divisible by `num_heads`. Dropout applies to
-attention probabilities and both residual branches during training. A final
-normalization and linear projection produce
-one embedding per input particle. `Phi_sizes[-1]` sets the latent width
+multi-head self-attention and, by default, a GELU feedforward network with
+residual connections. `hidden_dim` must be divisible by `num_heads`. Dropout
+applies to attention probabilities and both residual branches during training.
+A final normalization and linear projection produce one embedding per input
+particle. `Phi_sizes[-1]` sets the latent width
 (128 by default). Earlier `Phi_sizes` entries and `Phi_acts` configure only
 the standard Phi. Attention uses no positional embeddings. The standard
 energy-weighted sum, F stack, and output head follow either Phi.
 `attention_f=True` is unsupported.
+
+Set `use_ffn=False` to ablate the feedforward sublayer in every attention
+block. This removes its normalization, Dense layers, dropout, and residual
+addition while retaining self-attention and its residual path. This option
+helps measure the contribution of the feedforward transformation:
+
+```python
+model = AEFN(
+    attention_phi=True,
+    phi_attention_kwargs={"use_ffn": False},
+)
+```
+
+With the default attention dimensions and two blocks, disabling the FFNs
+reduces the attention-Phi model from **54,774** to **46,262** parameters
+(8,512 fewer). The default `use_ffn=True` retains the original architecture.
 
 A particle is valid if its energy is nonzero after applying `mask_val`.
 With the default `mask_val=0.0`, particles with `z=0` are padding. Masked

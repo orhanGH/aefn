@@ -64,8 +64,11 @@ class PhiAttention(Model):
         hidden_dim=32,
         ff_dim=64,
         dropout=0.0,
+        use_ffn=True,
         name="phi_attention",
     ):
+        if not isinstance(use_ffn, bool):
+            raise TypeError("use_ffn must be a Boolean")
         dimensions = {
             "latent_dim": latent_dim,
             "num_heads": num_heads,
@@ -114,10 +117,11 @@ class PhiAttention(Model):
             )(normalized, normalized, attention_mask=attention_mask)
             # Residual addition
             features = features + layers.Dropout(dropout)(attended)
-            normalized = layers.LayerNormalization(epsilon=1e-5)(features)
-            hidden = layers.Dense(ff_dim, activation="gelu")(normalized)
-            feedforward = layers.Dense(hidden_dim)(hidden)
-            features = features + layers.Dropout(dropout)(feedforward)
+            if use_ffn:
+                normalized = layers.LayerNormalization(epsilon=1e-5)(features)
+                hidden = layers.Dense(ff_dim, activation="gelu")(normalized)
+                feedforward = layers.Dense(hidden_dim)(hidden)
+                features = features + layers.Dropout(dropout)(feedforward)
 
         features = layers.LayerNormalization(epsilon=1e-5)(features)
         embeddings = layers.Dense(latent_dim, name="latent_projection")(features)

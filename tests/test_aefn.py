@@ -77,6 +77,26 @@ def test_attention_flags_require_booleans(flag):
         AEFN(**{flag: 0})
 
 
+def test_phi_attention_use_ffn_requires_boolean():
+    with pytest.raises(TypeError, match="use_ffn"):
+        PhiAttention(4, use_ffn=0)
+
+
+def test_phi_attention_default_matches_explicit_feedforward_configuration():
+    default = PhiAttention(5, num_heads=1, num_blocks=2)
+    explicit = PhiAttention(5, num_heads=1, num_blocks=2, use_ffn=True)
+    explicit.set_weights(default.get_weights())
+    phats = tf.constant(np.random.default_rng(42).normal(size=(2, 4, 2)), dtype=tf.float32)
+    valid = tf.constant([[True, True, False, True], [True, False, True, True]])
+
+    np.testing.assert_allclose(
+        default([phats, valid], training=False),
+        explicit([phats, valid], training=False),
+        atol=1e-7,
+        rtol=1e-7,
+    )
+
+
 @pytest.mark.parametrize("attention_phi", [False, True])
 def test_attention_f_is_unsupported(attention_phi):
     with pytest.raises(ValueError, match="attention_f=True is unsupported"):
@@ -176,6 +196,9 @@ def test_matches_energyflow_shapes_parameter_count_and_predictions(settings, exp
 def test_attention_phi_replaces_mlp_and_preserves_backend():
     standard = AEFN()
     model = AEFN(attention_phi=True)
+    model_without_ffn = AEFN(
+        attention_phi=True, phi_attention_kwargs={"use_ffn": False}
+    )
 
     assert isinstance(model.phi, PhiAttention)
     assert model.attention_phi is True
@@ -183,6 +206,8 @@ def test_attention_phi_replaces_mlp_and_preserves_backend():
     assert model.phi.output_shape == standard.phi.output_shape == (None, None, 128)
     assert model.count_params() == 54774
     assert standard.count_params() == 56630
+    assert model_without_ffn.count_params() == 46262
+    assert model.count_params() - model_without_ffn.count_params() == 8512
     assert [type(layer) for layer in model.f.layers] == [
         type(layer) for layer in standard.f.layers
     ]
@@ -196,7 +221,8 @@ def test_attention_phi_replaces_mlp_and_preserves_backend():
     assert model.get_layer("sum").axes == 1
 
 
-def test_attention_forward_backward_and_variable_input_shapes():
+@pytest.mark.parametrize("use_ffn", [True, False])
+def test_attention_forward_backward_and_variable_input_shapes(use_ffn):
     model = AEFN(
         attention_phi=True,
         Phi_sizes=(7,),
@@ -206,6 +232,7 @@ def test_attention_forward_backward_and_variable_input_shapes():
             "hidden_dim": 12,
             "ff_dim": 20,
             "dropout": 0.2,
+            "use_ffn": use_ffn,
         },
     )
     assert model.phi.output_shape == (None, None, 7)
@@ -218,7 +245,10 @@ def test_attention_forward_backward_and_variable_input_shapes():
     assert (config["num_heads"], config["key_dim"], config["dropout"]) == (2, 6, 0.2)
     assert sum(
         isinstance(layer, layers.Dense) and layer.units == 20 for layer in model.phi.layers
-    ) == 3
+    ) == (3 if use_ffn else 0)
+    assert sum(
+        isinstance(layer, layers.LayerNormalization) for layer in model.phi.layers
+    ) == (7 if use_ffn else 4)
 
     rng = np.random.default_rng(42)
     for batch, particles in ((3, 5), (1, 7), (1, 1)):
@@ -241,8 +271,11 @@ def test_attention_forward_backward_and_variable_input_shapes():
     assert all(gradient is not None and np.all(np.isfinite(gradient)) for gradient in gradients)
 
 
-def test_attention_phi_is_equivariant_and_jet_prediction_is_invariant():
-    model = AEFN(attention_phi=True)
+@pytest.mark.parametrize("use_ffn", [True, False])
+def test_attention_phi_is_equivariant_and_jet_prediction_is_invariant(use_ffn):
+    model = AEFN(
+        attention_phi=True, phi_attention_kwargs={"use_ffn": use_ffn}
+    )
     inspect = Model(model.inputs, [model.particle_embeddings, model.latent, model.output])
     zs = np.array([[0.2, 0.0, 1.3], [1.1, 0.6, 0.5]], dtype=np.float32)
     phats = np.random.default_rng(42).normal(size=(2, 3, 2)).astype(np.float32)
@@ -260,8 +293,13 @@ def test_attention_phi_is_equivariant_and_jet_prediction_is_invariant():
     np.testing.assert_allclose(permuted_prediction, prediction, atol=1e-5, rtol=1e-5)
 
 
-def test_attention_mask_excludes_padding_and_handles_fully_padded_jets():
-    model = AEFN(attention_phi=True, mask_val=-99.0)
+@pytest.mark.parametrize("use_ffn", [True, False])
+def test_attention_mask_excludes_padding_and_handles_fully_padded_jets(use_ffn):
+    model = AEFN(
+        attention_phi=True,
+        mask_val=-99.0,
+        phi_attention_kwargs={"use_ffn": use_ffn},
+    )
     inspect = Model(model.inputs, [model.particle_embeddings, model.latent, model.output])
     unpadded_zs = tf.constant([[2.3, 0.8]])
     unpadded_phats = tf.constant([[[0.2, 0.1], [-0.6, 0.4]]])
