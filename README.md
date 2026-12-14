@@ -73,3 +73,7 @@ splitting, zero padding, replacement components, flag validation, and dropout.
 The parity tests compare parameter counts and every Phi, aggregation, and F
 stage plus predictions against EnergyFlow after copying its weights. The
 shipped-example configuration has **56,630** parameters in both models.
+
+## About me
+
+Hi, I'm **Orhan Ugur** ([@orhanGH](https://github.com/orhanGH)). This repository is part of my work in machine learning, physics, data processing, and software development.
